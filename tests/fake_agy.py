@@ -9,7 +9,7 @@ if "--version" in sys.argv:
     sys.exit(0)
 
 log = os.environ.get("FAKE_AGY_LOG")
-stdin = sys.stdin.read()
+stdin = sys.stdin.buffer.read().decode("utf-8")  # wrapper writes UTF-8; do not use the locale codec (cp936 on Windows)
 if log:
     with open(log, "w", encoding="utf-8") as f:
         json.dump({"argv": sys.argv[1:], "stdin": stdin}, f)

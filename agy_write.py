@@ -30,6 +30,14 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 IS_WIN = os.name == "nt"
 EFFORTS = ["low", "medium", "high", "xhigh"]
 
+
+def _launch(cmd):
+    """Windows: run .cmd/.bat launchers via `cmd /d` so the user's cmd AutoRun hook
+    (e.g. conda's mamba_hook.bat) cannot swallow stdin or pollute stdout."""
+    if IS_WIN and os.path.splitext(cmd[0])[1].lower() in (".cmd", ".bat"):
+        return 'cmd.exe /d /s /c "' + subprocess.list2cmdline(cmd) + '"'
+    return cmd
+
 DEFAULTS = {
     # models the wrapper will accept; the first one is the default
     "allowed_models": ["gemini-4-neon", "gemini-4-hydrogen"],
@@ -390,7 +398,7 @@ def main():
         before = snapshot(root, excludes, int(cfg["max_scan_files"])) if track else None
         start = utcnow()
         try:
-            version = subprocess.run([agy, "--version"], capture_output=True, text=True).stdout.strip().splitlines()[0]
+            version = subprocess.run(_launch([agy, "--version"]), capture_output=True, text=True).stdout.strip().splitlines()[0]
         except Exception:
             version = "unknown"
 
@@ -412,7 +420,7 @@ def main():
                 open(os.path.join(run_dir, "events.jsonl"), "wb") as fout, \
                 open(os.path.join(run_dir, "stderr.log"), "wb") as ferr:
             try:
-                rc = subprocess.run(cmd, cwd=root, stdin=fin, stdout=fout, stderr=ferr).returncode
+                rc = subprocess.run(_launch(cmd), cwd=root, stdin=fin, stdout=fout, stderr=ferr).returncode
             except KeyboardInterrupt:
                 rc = 130
         elapsed = round(time.time() - t0, 1)
