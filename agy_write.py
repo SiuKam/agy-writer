@@ -32,12 +32,12 @@ EFFORTS = ["low", "medium", "high", "xhigh"]
 
 DEFAULTS = {
     # models the wrapper will accept; the first one is the default
-    "allowed_models": ["gemini-4-hydrogen", "gemini-3.8-flash"],
+    "allowed_models": ["gemini-4-neon", "gemini-4-hydrogen"],
     # efforts each model offers; agy ids carry the effort as a suffix (gemini-4-hydrogen-high) and
     # --effort is passed as well. A model not listed here is passed as is.
     "model_efforts": {
+        "gemini-4-neon": ["low", "medium", "high", "xhigh"],
         "gemini-4-hydrogen": ["low", "medium", "high", "xhigh"],
-        "gemini-3.8-flash": ["low", "medium", "high"],
     },
     "max_concurrent": 4,
     # agy execution mode: accept-edits lets agy write files; shell commands stay denied in headless mode
