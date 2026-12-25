@@ -24,6 +24,7 @@ with open(target, "w", encoding="utf-8") as f:
     f.write("draft\n")
 
 status = os.environ.get("FAKE_AGY_STATUS", "SUCCESS")
+response = os.environ.get("FAKE_AGY_RESPONSE", "WROTE " + out + (" PREAMBLE" if "Writer preamble" in prompt else ""))
 events = [
     {"event": "init", "conversation_id": conv, "init": {"model": "x"}},
     {"event": "step_update", "step_update": {"conversation_id": conv, "step_index": 1, "state": "DONE",
@@ -33,7 +34,7 @@ events = [
                                              "step_type": "tool", "tool_name": "run_command",
                                              "tool_info": {"name": "run_command", "error": {"message": "denied"}}}},
     {"event": "result", "result": {"conversation_id": conv, "status": status,
-                                   "response": "WROTE " + out + (" PREAMBLE" if "Writer preamble" in prompt else ""),
+                                   "response": response,
                                    "usage": {"input_tokens": 10, "output_tokens": 5},
                                    "denied_actions": [{"action": "command"}]}},
 ]

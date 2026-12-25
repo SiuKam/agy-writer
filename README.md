@@ -10,6 +10,7 @@
 |---|---|
 | `agy_write.py` | wrapper：限制模型和推理强度，控制并发，组装 `agy` 命令，记录每次运行 |
 | `preamble.md` | 每个任务前自动加上的写作规则（可在配置里换成自己的） |
+| `report_contract.md` | 每个任务末尾固定附加的结束回执格式 |
 | `agent/agy-writer.md` | Claude Code 子代理模板，由 `install.py` 填入本机路径 |
 | `install.py` | 把子代理装到 `~/.claude/agents/`（所有项目可用）或某个项目的 `.claude/agents/` |
 | `tests/` | 用假的 agy 测试 wrapper，不联网、不耗额度 |
@@ -44,6 +45,40 @@ python3 agy_write.py --name <slug> --effort <low|medium|high|xhigh> [--model <id
 - **继续写**：`--continue` 接着同一个 `--name` 最近一次的对话（记在 `<runs_dir>/sessions.json`），适合“按意见改第二稿”；`--resume <id>` 接指定对话。
 - **工作目录外的文件**：用 `--add-dir` 加进来。
 - **退出码**：一般与 agy 相同；agy 退出码为 0 但结果不是 `SUCCESS` 时返回 1；`2` 是参数或规则错误；`75` 是并发名额已满，可加 `--wait 600`。
+
+## 结束回执
+
+wrapper 每次都在任务正文后空一行，附上 [report_contract.md](report_contract.md)。自定义 `preamble`、`--continue` 和 `--resume` 都保留这段要求。文件缺失时 wrapper 以退出码 2 退出。
+
+agy 的最后一条消息以回执开头，随后写报告及任务要求直接返回的正文。例如，已写完引言、需要总控选定后续依据时：
+
+```text
+OUTCOME: blocked
+FILES: drafts/intro.md; notes.md
+QUESTION: 后续章节应以哪一版为准？
+OPTIONS: 初稿 | 修订稿
+```
+
+- `done` 表示任务完成。材料中的问题写进报告。单条论断缺少来源时按前言插入占位符。
+- `blocked` 表示需要总控回答才能继续。只有此时填写 `QUESTION` 和 `OPTIONS`。子代理原样转交问题和选项，等待总控决定，不能代答或自行续跑。
+- `failed` 表示无法完成且总控回答也无济于事。报告中说明原因。
+
+`FILES` 列出写过或修改过的文件，路径间用 `;` 加空格分隔。根目录内用相对路径，外部用绝对路径，未写文件填 `none`。
+
+wrapper 从 `last_message.md` 提取每个键首次出现在行首的值，容忍大小写差异、列表符号、粗体和反引号。消息缺失或为空时，下列 `meta.json` 字段均为 `null`。
+
+| 字段 | 含义 |
+|---|---|
+| `outcome` | 小写的 `done`、`blocked` 或 `failed`，缺失或非法时为 `null` |
+| `outcome_raw` | `OUTCOME` 的原始值，保留大小写，缺失时为 `null` |
+| `question`、`options` | 仅在 `blocked` 时记录问题和按竖线拆分、去掉首尾空白的选项列表，否则为 `null` |
+| `reported_files` | 回执中的文件列表，`none` 或 `-` 记为 `[]`，缺少 `FILES` 行记为 `null` |
+| `unreported_changes` | 检测到但回执没列出的路径，按字典序排列 |
+| `reported_not_detected` | 回执列出但未检测到的路径，按字典序排列，跳过 `exclude_from_changes` 和 `runs_dir` 下的路径。根目录外的路径只核对 `files_written_by_agy` |
+
+检测结果取 `files_written_by_agy` 和 `changed_files` 的并集。核对时三份路径统一用 `/`，去掉开头的 `./`，根目录内的绝对路径转成相对路径。若两种检测结果都为 `null`，或 `reported_files` 为 `null`，两个差异列表均为 `null`。已核对且没有差异时为 `[]`。
+
+标准输出紧跟 `STATUS` 打印 `OUTCOME: <值>`，缺失时打印 `OUTCOME: MISSING`，非法时打印 `OUTCOME: INVALID (<原值>)`。`blocked` 时另打印 `QUESTION` 和 JSON 格式的 `OPTIONS`。只有非空的差异列表才会以 `UNREPORTED_CHANGES` 或 `REPORTED_NOT_DETECTED` 打印为 JSON。回执和文件差异都不改变退出码。
 
 ## 配置
 
@@ -83,4 +118,4 @@ agy 每次运行从零开始。把固定的风格要求写进根目录的 `AGENT
 python3 -m unittest discover -s tests -v
 ```
 
-7 项测试在 macOS（Python 3.14）上通过；用真实的 agy 1.5.9 跑通过冒烟测试：gemini-4-hydrogen-xhigh 精简一句话（约 16 秒）。Windows 未验证。
+测试使用假 agy，可用 `FAKE_AGY_RESPONSE` 指定最后一条消息。此前用真实的 agy 1.5.9 跑通过冒烟测试：gemini-4-hydrogen-xhigh 精简一句话（约 16 秒）。Windows 未验证。

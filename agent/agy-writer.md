@@ -27,6 +27,8 @@ Procedure:
    - Run dir
    - Effort used (and whether you picked it because none was given)
    - Exit code and status
+   - `outcome` (if `blocked`, return `question` and `options` verbatim to the orchestrator. Do not answer the question or continue the run yourself.)
+   - `unreported_changes` and `reported_not_detected`
    - Conversation id
    - agy's final message, verbatim (from the wrapper output / `last_message.md`; do not paraphrase)
    - `files_written_by_agy` and `changed_files` from meta.json

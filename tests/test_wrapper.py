@@ -9,6 +9,7 @@ import unittest
 HERE = os.path.dirname(os.path.abspath(__file__))
 WRAPPER = os.path.join(os.path.dirname(HERE), "agy_write.py")
 FAKE = os.path.join(HERE, "fake_agy.py")
+CONTRACT = os.path.join(os.path.dirname(WRAPPER), "report_contract.md")
 
 
 class WrapperTest(unittest.TestCase):
@@ -46,6 +47,13 @@ class WrapperTest(unittest.TestCase):
         with open(self.log, encoding="utf-8") as f:
             return json.load(f)
 
+    def assert_contract(self, task):
+        content = json.loads(self.call()["stdin"])["message"]["content"]
+        with open(CONTRACT, encoding="utf-8") as f:
+            contract = f.read()
+        self.assertEqual(content.count("--- REPORT FORMAT"), 1)
+        self.assertTrue(content.endswith(task + "\n\n" + contract))
+
     def meta(self, out):
         run_dir = [l for l in out.splitlines() if l.startswith("RUN_DIR: ")][0][9:]
         with open(os.path.join(run_dir, "meta.json"), encoding="utf-8") as f:
@@ -67,6 +75,101 @@ class WrapperTest(unittest.TestCase):
         self.assertEqual(len(m["files_written_by_agy"]), 1)
         self.assertEqual(m["denied_actions"], [{"action": "command"}])
         self.assertEqual(m["tool_errors"][0]["tool"], "run_command")
+        self.assertIn("STATUS: SUCCESS\nOUTCOME: MISSING\n", r.stdout)
+        for key in ("outcome", "outcome_raw", "question", "options", "reported_files",
+                    "unreported_changes", "reported_not_detected"):
+            self.assertIsNone(m[key])
+
+    def test_done_report(self):
+        response = ("- **Outcome:** DoNe\n* `FILES`: `.\\drafts\\out.md`\n"
+                    "QUESTION: ignored\nOPTIONS: one | two\nOUTCOME: blocked\nFILES: none")
+        r = self.run_w("--name", "done", env={"FAKE_AGY_RESPONSE": response, "FAKE_AGY_WRITE": "drafts/out.md"})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        m = self.meta(r.stdout)
+        self.assertEqual(m["outcome"], "done")
+        self.assertEqual(m["outcome_raw"], "DoNe")
+        self.assertIsNone(m["question"])
+        self.assertIsNone(m["options"])
+        self.assertEqual(m["reported_files"], ["drafts/out.md"])
+        self.assertEqual(m["unreported_changes"], [])
+        self.assertEqual(m["reported_not_detected"], [])
+        self.assertIn("STATUS: SUCCESS\nOUTCOME: done\nCONVERSATION_ID:", r.stdout)
+
+    def test_blocked_report(self):
+        response = ("OUTCOME: blocked\nFILES: out.md\n**QUESTION**: Which draft?\n"
+                    "`Options:` first |  second | third\n\nQUESTION: ignored\nOPTIONS: ignored")
+        r = self.run_w("--name", "blocked", env={"FAKE_AGY_RESPONSE": response})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        m = self.meta(r.stdout)
+        self.assertEqual(m["outcome"], "blocked")
+        self.assertEqual(m["question"], "Which draft?")
+        self.assertEqual(m["options"], ["first", "second", "third"])
+        self.assertIn('STATUS: SUCCESS\nOUTCOME: blocked\nQUESTION: Which draft?\n'
+                      'OPTIONS: ["first", "second", "third"]\n', r.stdout)
+
+    def test_invalid_outcome(self):
+        r = self.run_w("--name", "invalid", env={"FAKE_AGY_RESPONSE": "OUTCOME: Unsure\nOUTCOME: done"})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        m = self.meta(r.stdout)
+        self.assertIsNone(m["outcome"])
+        self.assertEqual(m["outcome_raw"], "Unsure")
+        self.assertIn("OUTCOME: INVALID (Unsure)\n", r.stdout)
+
+    def test_unreported_changes(self):
+        for value in ("NONE", "-"):
+            r = self.run_w("--name", "unreported", env={"FAKE_AGY_RESPONSE": f"OUTCOME: failed\nFILES: {value}"})
+            self.assertEqual(r.returncode, 0, r.stderr)
+            m = self.meta(r.stdout)
+            self.assertEqual(m["outcome"], "failed")
+            self.assertEqual(m["reported_files"], [])
+            self.assertEqual(m["unreported_changes"], ["out.md"])
+            self.assertIn('UNREPORTED_CHANGES: ["out.md"]\n', r.stdout)
+            self.assertNotIn("REPORTED_NOT_DETECTED:", r.stdout)
+
+    def test_reported_not_detected(self):
+        with open(os.path.join(self.root, ".agy-writer.json"), "w") as f:
+            json.dump({"runs_dir": "logs", "exclude_from_changes": ["skip/"]}, f)
+        target = os.path.join(self.root, "out.md")
+        response = f"""OUTCOME: done
+FILES: "{target}"; 'z.md'; skip/x; ./logs/y; skip2/a.md"""
+        r = self.run_w("--name", "extra", env={"FAKE_AGY_RESPONSE": response})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        m = self.meta(r.stdout)
+        self.assertEqual(m["reported_files"], ["out.md", "z.md", "skip/x", "logs/y", "skip2/a.md"])
+        self.assertEqual(m["reported_not_detected"], ["skip2/a.md", "z.md"])
+        self.assertIn('REPORTED_NOT_DETECTED: ["skip2/a.md", "z.md"]\n', r.stdout)
+        self.assertNotIn("UNREPORTED_CHANGES:", r.stdout)
+
+    def test_external_write_without_scan(self):
+        with open(os.path.join(self.root, ".agy-writer.json"), "w") as f:
+            json.dump({"track_changes": False}, f)
+        target = os.path.join(self.tmp, "external.md")
+        response = f"OUTCOME: done\nFILES: {target}; {target}.missing"
+        r = self.run_w("--name", "external", env={"FAKE_AGY_WRITE": target, "FAKE_AGY_RESPONSE": response})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        m = self.meta(r.stdout)
+        self.assertIsNone(m["changed_files"])
+        self.assertEqual(m["unreported_changes"], [])
+        self.assertEqual(m["reported_not_detected"], [target.replace("\\", "/") + ".missing"])
+
+    def test_custom_preamble_and_resume(self):
+        with open(os.path.join(self.root, "custom.md"), "w") as f:
+            f.write("Custom instructions\n")
+        with open(os.path.join(self.root, ".agy-writer.json"), "w") as f:
+            json.dump({"preamble": "custom.md"}, f)
+        r = self.run_w("--name", "custom", "--resume", "conv-9")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(json.loads(self.call()["stdin"])["message"]["content"].startswith("Custom instructions\n\n"))
+        self.assert_contract("写一段话。")
+
+    def test_missing_contract(self):
+        wrapper = shutil.copy(WRAPPER, self.tmp)
+        shutil.copy(os.path.join(os.path.dirname(WRAPPER), "preamble.md"), self.tmp)
+        r = subprocess.run([sys.executable, wrapper, "--root", self.root, "--name", "missing", "--effort", "low",
+                            "--prompt-file", self.brief], capture_output=True, text=True, env=self.env)
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("report_contract.md", r.stderr)
+        self.assertFalse(os.path.exists(self.log))
 
     def test_effort_and_model_policy(self):
         r = self.run_w("--name", "t2", "--effort", "xhigh")
@@ -96,6 +199,7 @@ class WrapperTest(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         argv = self.call()["argv"]
         self.assertEqual(argv[argv.index("--conversation") + 1], "conv-42")
+        self.assert_contract("写一段话。")
 
     def test_failed_status_gives_nonzero(self):
         r = self.run_w("--name", "f", env={"FAKE_AGY_STATUS": "ERROR"})
@@ -130,7 +234,7 @@ class WrapperTest(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         content = json.loads(self.call()["stdin"])["message"]["content"]
         self.assertIn("STYLE RULES", content)
-        self.assertTrue(content.rstrip().endswith("从标准输入来的任务"))
+        self.assert_contract("从标准输入来的任务")
 
 
 if __name__ == "__main__":

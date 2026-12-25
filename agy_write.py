@@ -18,6 +18,7 @@ Settings come from built-in defaults, then ~/.agy-writer/config.json, then
 import argparse
 import datetime
 import json
+import ntpath
 import os
 import re
 import shutil
@@ -252,6 +253,87 @@ def scan_events(path):
     return conv, result, written, tools, errors
 
 
+# ---- final report: keep agy's original message and the two detection sources intact ----
+
+REPORT_LINE = re.compile(
+    r"^\s*(?:(?:[-+*]|\d+[.)])\s+)?([*`]*)(OUTCOME|FILES|QUESTION|OPTIONS)([*`]*)\s*:\s*(.*)$",
+    re.IGNORECASE,
+)
+
+
+def report_fields(path):
+    fields = {}
+    try:
+        with open(path, encoding="utf-8") as f:
+            for line in f:
+                match = REPORT_LINE.match(line)
+                if not match:
+                    continue
+                opening, key, closing, value = match.groups()
+                value = value.strip()
+                # Markdown may enclose the key, the key with its colon, or the whole line.
+                if opening and not closing:
+                    if value.startswith(opening):
+                        value = value[len(opening):].strip()
+                    else:
+                        value = value.removesuffix(opening).strip()
+                fields.setdefault(key.lower(), value)
+    except FileNotFoundError:
+        pass
+    return fields
+
+
+def report_path(path, root):
+    path = path.replace("\\", "/")
+    if os.path.isabs(path):
+        try:
+            rel = os.path.relpath(path, root).replace("\\", "/")
+        except ValueError:  # different Windows drives
+            return path
+        return path if rel == ".." or rel.startswith("../") else rel
+    while path.startswith("./"):
+        path = path[2:]
+    return path
+
+
+def parse_report(path, root, written, changed, excludes):
+    fields = report_fields(path)
+    raw = fields.get("outcome")
+    if raw:
+        for mark in ("**", "`"):
+            if raw.startswith(mark) and raw.endswith(mark) and len(raw) >= 2 * len(mark):
+                raw = raw[len(mark):-len(mark)].strip()
+    outcome = (raw or "").lower()
+    if outcome not in ("done", "blocked", "failed"):
+        outcome = None
+    question = options = None
+    if outcome == "blocked":
+        question = fields.get("question")
+        if "options" in fields:
+            options = [s.strip() for s in fields["options"].split("|") if s.strip()]
+
+    reported = unreported = undetected = None
+    if "files" in fields:
+        paths = [s.strip().strip("`'\"").strip() for s in fields["files"].split(";")]
+        if len(paths) == 1 and paths[0].lower() in ("none", "-"):
+            paths = []
+        reported = [report_path(p, root) for p in paths if p]
+        if written is not None or changed is not None:
+            writes = {report_path(p, root) for p in written or []}
+            changes = {report_path(p, root) for p in changed or []}
+            unreported = sorted((writes | changes).difference(reported))
+            # Only tool events can confirm writes outside the scanned root.
+            undetected = sorted(
+                p for p in set(reported) - writes
+                if not p.startswith(tuple(excludes))
+                and (p.startswith("/") or ntpath.isabs(p) or p not in changes)
+            )
+    return {
+        "outcome": outcome, "outcome_raw": raw, "question": question, "options": options,
+        "reported_files": reported, "unreported_changes": unreported, "reported_not_detected": undetected,
+    }
+
+
 def load_sessions(path):
     try:
         with open(path, encoding="utf-8") as f:
@@ -329,6 +411,9 @@ def main():
     preamble = resolve(cfg["preamble"], root) if cfg["preamble"] else os.path.join(HERE, "preamble.md")
     if not os.path.isfile(preamble):
         die(f"Missing preamble {preamble}")
+    contract = os.path.join(HERE, "report_contract.md")
+    if not os.path.isfile(contract):
+        die(f"Missing report contract {contract}")
     extra_files = []
     for x in a.extras:
         p = cfg["extra_preambles"].get(x)
@@ -382,6 +467,8 @@ def main():
             with open(p, encoding="utf-8") as g:
                 parts.append(g.read().rstrip("\n"))
         parts.append(user_prompt.rstrip("\n"))
+        with open(contract, encoding="utf-8") as g:
+            parts.append(g.read().rstrip("\n"))
         full_prompt = "\n\n".join(parts) + "\n"
         with open(os.path.join(run_dir, "prompt.md"), "w", encoding="utf-8", newline="\n") as f:
             f.write(full_prompt)
@@ -390,10 +477,8 @@ def main():
         with open(stdin_path, "w", encoding="utf-8", newline="\n") as f:
             f.write(json.dumps({"event": "user", "message": {"content": full_prompt}}, ensure_ascii=False) + "\n")
 
-        rel_runs = os.path.relpath(runs_dir, root).replace("\\", "/")
         excludes = list(cfg["exclude_from_changes"])
-        if not rel_runs.startswith(".."):
-            excludes.append(rel_runs.rstrip("/") + "/")
+        excludes.append(report_path(runs_dir, root).rstrip("/") + "/")
         track = cfg["track_changes"]
         before = snapshot(root, excludes, int(cfg["max_scan_files"])) if track else None
         start = utcnow()
@@ -434,7 +519,8 @@ def main():
         conv, result, written, tools, tool_errors = scan_events(os.path.join(run_dir, "events.jsonl"))
         result = result or {}
         response = result.get("response") or ""
-        with open(os.path.join(run_dir, "last_message.md"), "w", encoding="utf-8", newline="\n") as f:
+        last_message = os.path.join(run_dir, "last_message.md")
+        with open(last_message, "w", encoding="utf-8", newline="\n") as f:
             f.write(response)
         status = result.get("status")
         if rc == 0 and status and status != "SUCCESS":
@@ -455,6 +541,7 @@ def main():
             "conversation_id": conv or (resume or None),
             "exit_code": rc,
             "changed_files": changed,
+            **parse_report(last_message, root, written, changed, excludes),
             "command": cmd_txt,
             "wrapper": "agy-writer/agy_write.py",
         }
@@ -469,6 +556,17 @@ def main():
     print(f"RUN_DIR: {run_dir}")
     print(f"EXIT_CODE: {rc}")
     print(f"STATUS: {status}")
+    outcome = meta["outcome"]
+    if outcome is None:
+        raw = meta["outcome_raw"]
+        outcome = "MISSING" if raw is None else f"INVALID ({raw})"
+    print(f"OUTCOME: {outcome}")
+    if outcome == "blocked":
+        print(f"QUESTION: {meta['question'] or ''}")
+        print(f"OPTIONS: {json.dumps(meta['options'] or [], ensure_ascii=False)}")
+    for key in ("unreported_changes", "reported_not_detected"):
+        if meta[key]:
+            print(f"{key.upper()}: {json.dumps(meta[key], ensure_ascii=False)}")
     print(f"CONVERSATION_ID: {meta['conversation_id']}")
     print(f"FILES_WRITTEN: {json.dumps(written, ensure_ascii=False)}")
     if meta["denied_actions"]:
